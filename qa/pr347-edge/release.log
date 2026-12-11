@@ -1,0 +1,17 @@
+Browser PID: 7612
+Edge executable: 158.0.4370.61
+Window DPI: 168
+Loaded msedge.dll: 158.0.4370.61
+WacOS title bars attached: True
+Loaded WacOS module: WacOSWindow-20261211-194611-469.dll
+pr347-edge-final-normal.png: rect=101,112,1971,1222, maximized=False, active=True, WacOS=True, customTitleBar=True, tabSpacingHook=True
+pr347-edge-final-maximized.png: rect=0,0,3840,2076, maximized=True, active=True, WacOS=True, customTitleBar=True, tabSpacingHook=True
+pr347-edge-final-inactive.png: rect=0,0,3840,2076, maximized=True, active=False, WacOS=True, customTitleBar=True, tabSpacingHook=True
+pr347-edge-final-reactivated.png: rect=0,0,3840,2076, maximized=True, active=True, WacOS=True, customTitleBar=True, tabSpacingHook=True
+pr347-edge-final-mid-drag.png: rect=176,159,2046,1269, maximized=False, active=True, WacOS=True, customTitleBar=True, tabSpacingHook=True
+Drag delta: x=150, y=94; target was x=160, y=100
+pr347-edge-final-after-drag.png: rect=251,206,2121,1316, maximized=False, active=True, WacOS=True, customTitleBar=True, tabSpacingHook=True
+Commit: 02c94227f7ec4ac278f80ffdc15e6e2793e14ac7
+Windows: 26H2 build 26300.10251
+Build: DLL profile for WacOSWindow.dll; release profile for WacOSTitleBars.exe; standard WacOSGancho.dll loader.
+Matching Application Error events: 0

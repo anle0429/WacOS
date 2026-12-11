@@ -1,0 +1,14 @@
+Browser PID: 21228
+Edge executable: 158.0.4370.61
+Window DPI: 168
+Loaded msedge.dll: 158.0.4370.61
+WacOS title bars attached: True
+Loaded WacOS module: WacOSWindow-20261211-194126-642.dll
+pr347-edge-debug-loader-normal.png: rect=101,112,1972,1222, maximized=False, active=True, WacOS=True, customTitleBar=True, tabSpacingHook=True
+Double-click did not maximize the window; invoked Windows maximize for the state check.
+pr347-edge-debug-loader-maximized.png: rect=101,112,1972,1222, maximized=False, active=True, WacOS=True, customTitleBar=True, tabSpacingHook=True
+Windows Event 1000 at 12/11/2026 13:47:21
+Faulting application name: msedge.exe, version: 158.0.4370.61, time stamp: 0x6b10b563
+Faulting module name: WacOSWindow-20261211-194126-642.dll, version: 0.0.0.0, time stamp: 0x6b1c51e6
+Exception code: 0xc0000409
+Faulting process id: 0x52EC
