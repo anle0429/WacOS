@@ -1,6 +1,6 @@
 # Weather scenes
 
-Weather and the desktop Weather widget share [one native renderer](../../comum/src/weather_sky.rs).
+Weather draws its sky with the [native renderer](../../comum/src/weather_sky.rs). The desktop widget shares the forecast model and uses the regular Shell widget backdrop.
 The app owns its list of cities, search and refresh cycle. Shell owns the desktop
 widgets, the saved forecast and the existing menu bar, Island and Siri readings.
 The two processes do not share graphics resources.
@@ -29,8 +29,8 @@ The clock and forecast are fixed at a fictional equatorial location. A named
 fixture controls art direction and uses the nearest existing forecast symbol.
 Use `wmo-<number>` for the exact provider mapping and localized condition label.
 The foreground shows the destination reading during a transition, as it does
-when new data arrives. Only the app animates. Widget photos ignore elapsed
-animation time and show the destination, unless you pin an explicit blend.
+when new data arrives. The app animates the sky. Widget photos show the
+destination forecast using the selected Shell style.
 
 | Controls | Meaning |
 | --- | --- |
@@ -117,15 +117,10 @@ inputs are absent. They never fill missing measurements in the UI.
   size, DPI and target changes invalidate the cache. A layer above 8.4 million
   pixels (about 32 MiB) or a failed capture falls back to a viewport-sized
   layer when possible, then direct drawing.
-- [WidgetSky](../../shell/src/widgets/sky.rs) renders still snapshots in
-  standard and dark styles. Transparent and tinted styles keep the Shell's
-  native backdrop and accent when available. With reduced transparency or
-  no supported backdrop, the widget falls back to a solid sky. The small
-  layout leaves room for a left-aligned temperature. The medium reserves a
-  six-hour strip and the large reserves three rows. The desktop has no sky
-  timer, animation worker or per-frame text cache. Forecast and settings
-  changes refresh the snapshot. The existing minute tick updates daylight
-  and forecast hours, deferring covered widgets until they reappear.
+- Desktop Weather uses the same backdrop, appearance and accent as the other
+  widgets. The small layout shows the current conditions, the medium adds six
+  hours and the large adds three rows. Forecast updates, the Shell minute tick
+  and appearance changes refresh the widget.
 - In the foreground, [cadence](src/clock.rs) follows the window's display
   refresh rate at high quality on AC power. A monotonic worker posts at most
   one pending frame message. Weather requests [immediate Direct2D presentation](https://learn.microsoft.com/en-us/windows/win32/api/d2d1/ne-d2d1-d2d1_present_options)

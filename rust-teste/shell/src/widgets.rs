@@ -2,7 +2,7 @@
 //! Ficam logo acima da área de trabalho (abaixo de todas as janelas), arrastáveis; posições em ajustes.txt.
 //! Medidas da referência (Sequoia, 0,72 px por pt): pequeno 170 × 170 pt, médio 356 × 170 pt, 16 pt entre eles,
 //! canto de 21 pt.
-//! Weather uses a still sky or the user's glass style. Only the Weather app animates the sky.
+//! Weather uses the same native backdrop as the other desktop widgets.
 //! O tempo vem do Open-Meteo (sem chave), a cada 15 min, para a cidade em ajustes.txt (padrão: a do fuso do Windows);
 //! a última resposta fica em %APPDATA%\Shell\tempo.json para aparecer já ao ligar.
 //! Modo foto: --painel=widgets (lê o tempo.json, não busca nada nem grava).
@@ -11,12 +11,13 @@
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::Mutex;
 
-use comum::weather_sky::icon::{draw_icon_ink, icon_of, sun, Icon};
+use comum::weather_sky::icon::{draw_icon_ink, icon_of, sun};
 use comum::weather_sky::{self, Forecast, Hour, Observation, Report, Symbol};
 
-mod sky;
 #[cfg(feature = "weather-preview")]
-pub(crate) use sky::photo as weather_photo;
+mod preview;
+#[cfg(feature = "weather-preview")]
+pub(crate) use preview::photo as weather_photo;
 use comum::windows::core::*;
 use comum::windows::Win32::Foundation::*;
 use comum::windows::Win32::Graphics::Direct2D::Common::*;
@@ -93,6 +94,9 @@ fn covered_widgets_catch_up_independently() {
         }
     }
     assert_eq!(draws, 1);
+    assert!(!widget_due(Kind::Weather, false, false, false, false));
+    assert!(widget_due(Kind::Weather, true, false, false, false));
+    assert!(widget_due(Kind::Weather, false, true, false, false));
     assert!(widget_due(Kind::Notes, false, false, true, false));
     assert!(widget_due(Kind::Notes, true, false, false, false));
     assert!(!widget_due(Kind::Notes, false, false, false, true));
@@ -149,7 +153,6 @@ struct S {
     /// janela que recebe os relógios e a chegada do tempo
     timer: HWND,
     dark: bool,
-    sky: sky::WidgetSky,
     placing: bool,
     last_minute: i32,
     drag: Option<usize>,
@@ -582,10 +585,7 @@ unsafe fn poly(pts: &[Ponto]) -> Option<ID2D1PathGeometry> {
     let _ = sk.Close();
     Some(p)
 }
-/// símbolos do tempo no estilo multicolorido do SF Symbols (mono: tudo branco, para o vidro do modo escuro)
-unsafe fn draw_icon(dc: &Dc, br: &Br, ic: Icon, cx: f32, cy: f32, s_: f32, mono: bool) {
-    draw_icon_ink(dc, br, ic, cx, cy, s_, mono, WHITE);
-}
+
 /// o tempo na barra de menus (barra_clima): o mesmo desenho, monocromático na cor do texto da barra
 pub unsafe fn icone_clima(dc: &Dc, br: &Br, code: i32, day: bool, cx: f32, cy: f32, s_: f32, ink: Cor) {
     draw_icon_ink(dc, br, icon_of(code, day), cx, cy, s_, true, ink);
@@ -806,6 +806,9 @@ unsafe fn paint_world(dc: &Dc, br: &Br, st: Option<&ID2D1StrokeStyle>, w_: f32, 
 }
 // ---------------------------------------------------------------- tempo
 unsafe fn paint_weather(dc: &Dc, br: &Br, w_: f32, h: f32, dark: bool, wx: &Weather) {
+    let ink = if dark { WHITE } else { c(0.0, 0.0, 0.0, 0.88) };
+    let secondary = Cor { a: ink.a * 0.75, ..ink };
+    let divider = Cor { a: 0.18, ..ink };
     let max_city = if w_ < SMALL + 1.0 { w_ - 30.0 } else { w_ - 90.0 };
     let city = corta(&city(), if w_ < SMALL + 1.0 { 14.0 } else { 15.0 }, DWRITE_FONT_WEIGHT_SEMI_BOLD, max_city);
     let deg = |v: f32| format!("{}°", tf_(v).round() as i64);
@@ -814,39 +817,39 @@ unsafe fn paint_weather(dc: &Dc, br: &Br, w_: f32, h: f32, dark: bool, wx: &Weat
     if w_ < SMALL + 1.0 {
         // pequeno: a cidade, a temperatura grande e, embaixo, o ícone, a condição e a máxima/mínima
         dc.PushAxisAlignedClip(&rf(0.0, 0.0, w_ - 12.0, h), D2D1_ANTIALIAS_MODE_ALIASED);
-        txt(dc, br, &city, 14.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, rf(16.0, 12.0, 400.0, 30.0), WHITE, false);
+        txt(dc, br, &city, 14.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, rf(16.0, 12.0, 400.0, 30.0), ink, false);
         dc.PopAxisAlignedClip();
-        txt(dc, br, &temp, 40.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, rf(13.0, 30.0, w_, 80.0), WHITE, true);
+        txt(dc, br, &temp, 40.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, rf(13.0, 30.0, w_, 80.0), ink, true);
         if !wx.ok {
             return;
         }
-        draw_icon(dc, br, icon_of(wx.code, wx.day), 27.0, 104.0, 18.0, dark);
+        draw_icon_ink(dc, br, icon_of(wx.code, wx.day), 27.0, 104.0, 18.0, dark, ink);
         let condition = condition_of(wx.code, wx.day);
         let measured = width(&condition, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD).max(1.0);
         let size = (12.0 * (w_ - 28.0) / measured).clamp(10.0, 12.0);
         let condition = corta(&condition, size, DWRITE_FONT_WEIGHT_SEMI_BOLD, w_ - 26.0);
-        txt(dc, br, &condition, size, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, rf(16.0, 118.0, w_ - 10.0, 136.0), WHITE, false);
-        txt(dc, br, &maxmin(), 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, rf(16.0, 136.0, w_ - 10.0, 154.0), WHITE, false);
+        txt(dc, br, &condition, size, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, rf(16.0, 118.0, w_ - 10.0, 136.0), ink, false);
+        txt(dc, br, &maxmin(), 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, rf(16.0, 136.0, w_ - 10.0, 154.0), ink, false);
         return;
     }
-    txt(dc, br, &city, 15.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, rf(17.0, 12.0, 250.0, 32.0), WHITE, false);
+    txt(dc, br, &city, 15.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, rf(17.0, 12.0, 250.0, 32.0), ink, false);
     {
         // seta de localização (location.fill)
         let (x, y) = (17.0 + width(&city, 15.0, DWRITE_FONT_WEIGHT_SEMI_BOLD) + 5.0, 22.0);
         if let Some(p) = poly(&[pt(x + 9.0, y - 5.0), pt(x + 5.0, y + 5.0), pt(x + 4.0, y + 1.0), pt(x, y)]) {
-            br.SetColor(&WHITE);
+            br.SetColor(&ink);
             dc.FillGeometry(&p, br, None);
         }
     }
-    txt(dc, br, &temp, 44.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, rf(14.0, 32.0, 200.0, 86.0), WHITE, true);
+    txt(dc, br, &temp, 44.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, rf(14.0, 32.0, 200.0, 86.0), ink, true);
     if !wx.ok {
-        txt(dc, br, &tr("Buscando o tempo…"), 13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, rf(0.0, 110.0, w_, 140.0), c(1.0, 1.0, 1.0, 0.7), false);
+        txt(dc, br, &tr("Buscando o tempo…"), 13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, rf(0.0, 110.0, w_, 140.0), secondary, false);
         return;
     }
-    draw_icon(dc, br, icon_of(wx.code, wx.day), w_ - 26.0, 24.0, 22.0, dark);
+    draw_icon_ink(dc, br, icon_of(wx.code, wx.day), w_ - 26.0, 24.0, 22.0, dark, ink);
     let condition = corta(&condition_of(wx.code, wx.day), 13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, w_ - 144.0);
-    txt(dc, br, &condition, 13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING, rf(120.0, 38.0, w_ - 17.0, 56.0), WHITE, false);
-    txt(dc, br, &maxmin(), 13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING, rf(120.0, 57.0, w_ - 17.0, 75.0), WHITE, false);
+    txt(dc, br, &condition, 13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING, rf(120.0, 38.0, w_ - 17.0, 56.0), ink, false);
+    txt(dc, br, &maxmin(), 13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING, rf(120.0, 57.0, w_ - 17.0, 75.0), ink, false);
     // próximas horas: 6 no médio, 18 (três fileiras) no grande
     let now = unix_now();
     let first = wx.hours.iter().position(|hr| hr.t > now).unwrap_or(wx.hours.len());
@@ -855,7 +858,7 @@ unsafe fn paint_weather(dc: &Dc, br: &Br, w_: f32, h: f32, dark: bool, wx: &Weat
     for f in 0..fileiras {
         let dy = f as f32 * 86.0;
         if f > 0 {
-            br.SetColor(&c(1.0, 1.0, 1.0, 0.18));
+            br.SetColor(&divider);
             dc.DrawLine(pt(17.0, 86.0 + dy), pt(w_ - 17.0, 86.0 + dy), br, 1.0, None);
         }
         for i in 0..6 {
@@ -864,9 +867,9 @@ unsafe fn paint_weather(dc: &Dc, br: &Br, w_: f32, h: f32, dark: bool, wx: &Weat
             // a hora como no widget do Mac: "14" (24 h) ou "2 PM" (12 h), sem o "h"
             let hh = local_minute_of_day(hr.t, wx.utc_offset) / 60;
             let rotulo = if crate::shell::hora12() { format!("{} {}", if hh % 12 == 0 { 12 } else { hh % 12 }, if hh < 12 { "AM" } else { "PM" }) } else { format!("{hh:02}") };
-            txt(dc, br, &rotulo, 11.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, rf(cx - 30.0, 92.0 + dy, cx + 30.0, 108.0 + dy), c(1.0, 1.0, 1.0, 0.75), false);
-            draw_icon(dc, br, icon_of(hr.code, hr.day), cx, 125.0 + dy, 21.0, dark);
-            txt(dc, br, &deg(hr.temp), 13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, rf(cx - 30.0, 144.0 + dy, cx + 30.0, 162.0 + dy), WHITE, false);
+            txt(dc, br, &rotulo, 11.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, rf(cx - 30.0, 92.0 + dy, cx + 30.0, 108.0 + dy), secondary, false);
+            draw_icon_ink(dc, br, icon_of(hr.code, hr.day), cx, 125.0 + dy, 21.0, dark, ink);
+            txt(dc, br, &deg(hr.temp), 13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, rf(cx - 30.0, 144.0 + dy, cx + 30.0, 162.0 + dy), ink, false);
         }
     }
 }
@@ -1590,19 +1593,9 @@ unsafe fn draw_widget(dc: &Dc, kind: Kind, w_: f32, h: f32, glass: bool) -> (boo
         br.SetColor(&c(0.0, 0.0, 0.0, 0.16));
         dc.FillRoundedRectangle(&rr(rf(0.0, 0.0, w_, h), widget_radius(), widget_radius()), &br);
     }
-    let mut ceu = false;
     match kind {
         Kind::World => paint_world(dc, &br, caps, w_, h, dark),
-        Kind::Weather => {
-            let wx = wx();
-            if st.vidro_widgets {
-                st.sky.release();
-            } else {
-                ceu = true;
-                st.sky.draw(dc, rf(0.0, 0.0, w_, h), &wx, est == "escuro");
-            }
-            paint_weather(dc, &br, w_, h, dark, &wx);
-        }
+        Kind::Weather => paint_weather(dc, &br, w_, h, dark, &wx()),
         Kind::Clock => paint_clock(dc, &br, caps, w_, h, dark),
         Kind::Digital => paint_digital(dc, &br, w_, h, dark),
         Kind::Music => paint_music(dc, &br, w_, h, dark),
@@ -1621,15 +1614,11 @@ unsafe fn draw_widget(dc: &Dc, kind: Kind, w_: f32, h: f32, glass: bool) -> (boo
     }
     let mut tint = if dark {
         c(0.10, 0.10, 0.11, 0.38)
-    } else if matches!(kind, Kind::Clock | Kind::Digital | Kind::Music) {
+    } else if matches!(kind, Kind::Weather | Kind::Clock | Kind::Digital | Kind::Music) {
         c(0.96, 0.95, 1.0, 0.30)
     } else {
         c(1.0, 1.0, 1.0, 0.0)
     };
-    if ceu && !st.vidro_widgets {
-        // o céu do Tempo é opaco: sem a tinta escura atrás, que vazava nos cantos arredondados
-        tint = c(0.0, 0.0, 0.0, 0.0);
-    }
     if st.vidro_widgets {
         // vidro claro (Transparente) ou na cor de destaque (Tingido), o papel de parede aparece
         if est == "tingido" {
@@ -1650,17 +1639,12 @@ fn paint(i: usize) {
     let sc = ui::scale(wd.wnd);
     let (wpx, hpx) = ((wd.w * sc).round() as i32, (wd.h * sc).round() as i32);
     let Some(dc) = ui::gpu_begin(&mut wd.s, wpx, hpx, sc) else { return };
-    // o desenho cobre os pixels inteiros da janela: com 366,5 de largura a última coluna ficava pela metade e o vidro
-    // escuro de trás aparecia como uma risca preta na borda (no céu do Tempo, que é opaco, dava para ver)
+    // Match the rounded pixel bounds of the backdrop to avoid a dark seam at fractional DPI.
     let (kind, ww_, hh_, glass, back) = (wd.kind, wpx as f32 / sc, hpx as f32 / sc, wd.glass, wd.back);
     let (_, tint) = unsafe { draw_widget(&dc, kind, ww_, hh_, glass) };
     ui::gpu_end(&mut s().w[i].s);
     if glass {
         backdrop::set(back, wpx as f32, hpx as f32, widget_radius() * sc, tint);
-        if kind == Kind::Weather {
-            // o céu opaco do Tempo não precisa do vidro: a borda serrilhada dele, somada à do céu, escurecia os quatro cantos
-            backdrop::fade(back, if tint.a == 0.0 && !s().vidro_widgets { 0.0 } else { 1.0 }, 1.0, 0.0, 0.0);
-        }
     }
 }
 const MAX_ENTER_CURVE_LEN: usize = 36;
@@ -2158,9 +2142,6 @@ fn show(i: usize, on: bool) {
             let _ = ShowWindow(st.w[i].wnd, SW_HIDE);
             let _ = ShowWindow(st.w[i].back, SW_HIDE);
         }
-        if !on && st.w[i].kind == Kind::Weather {
-            st.sky = sky::WidgetSky::default();
-        }
     }
 }
 /// tamanho (issue #39): widget.<id>.tam = p, m ou g. O Nascer do Sol e a Lua não têm o grande.
@@ -2619,23 +2600,20 @@ unsafe fn covered(window: HWND, foreground: Option<RECT>) -> bool {
     })
 }
 
-// Piggyback on the existing desktop minute tick. A covered clock can reset
-// last_minute every second, so Weather tracks its own last successful update.
-unsafe fn refresh_weather(st: &mut S, foreground: Option<RECT>) {
-    if !st.sky.needs_paint((unix_now() / 60.0) as i64, st.dark) {
-        return;
-    }
-    for i in 0..st.w.len() {
-        let w = &st.w[i];
-        if w.kind != Kind::Weather || !w.on {
-            continue;
-        }
-        if crate::jogo::vidro_pausado() || !IsWindowVisible(w.wnd).as_bool() || covered(w.wnd, foreground) {
-            st.sky.invalidate();
-            st.sky.release();
-            continue;
-        }
+// Build 71 tracks deferred repaints per widget. A covered Weather widget
+// catches up on the next visible tick without waking the sky renderer.
+unsafe fn repaint_if_visible(st: &mut S, i: usize, foreground: Option<RECT>) {
+    let w = &mut st.w[i];
+    w.pending_paint = covered(w.wnd, foreground)
+        || (w.kind == Kind::Weather && (crate::jogo::vidro_pausado() || !IsWindowVisible(w.wnd).as_bool()));
+    if !w.pending_paint {
         paint(i);
+    }
+}
+
+unsafe fn refresh_weather(st: &mut S, foreground: Option<RECT>) {
+    if let Some(i) = st.w.iter().position(|w| w.kind == Kind::Weather && w.on) {
+        repaint_if_visible(st, i, foreground);
     }
 }
 
@@ -2657,12 +2635,8 @@ unsafe extern "system" fn timer_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             }
             LRESULT(0)
         }
-        WM_DESTROY if h == st.timer => {
-            st.sky = sky::WidgetSky::default();
-            LRESULT(0)
-        }
+
         WM_WX_READY => {
-            st.sky.invalidate();
             refresh_weather(st, foreground_bounds());
             for i in 0..st.w.len() {
                 if st.w[i].kind == Kind::Sun {
@@ -2701,7 +2675,6 @@ unsafe extern "system" fn timer_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             // a janela da frente cobre o widget inteiro (app maximizado ou em tela cheia): os ponteiros não são vistos,
             // então não pinta a cada segundo; descoberto, o próximo tique pinta tudo
             let frente = foreground_bounds();
-            refresh_weather(st, frente);
             // Notas e Lembretes: o app gravou (troca o arquivo por um .tmp, a pasta muda de hora): pinta já
             let (mut mud_n, mut mud_l) = (false, false);
             if st.w.iter().any(|w| w.on && w.kind == Kind::Notes) {
@@ -2725,12 +2698,8 @@ unsafe extern "system" fn timer_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                 }
                 // o digital sem segundos só muda na virada do minuto (all)
                 let k = st.w[i].kind;
-                if k == Kind::Weather { continue; }
                 if widget_due(k, st.w[i].pending_paint, all, mud_n, mud_l) {
-                    st.w[i].pending_paint = covered(st.w[i].wnd, frente);
-                    if !st.w[i].pending_paint {
-                        paint(i);
-                    }
+                    repaint_if_visible(st, i, frente);
                 }
             }
             LRESULT(0)
@@ -2744,7 +2713,6 @@ unsafe extern "system" fn timer_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             LRESULT(0)
         }
         WM_SETTINGCHANGE => {
-            st.sky.invalidate();
             refresh_weather(st, foreground_bounds());
             if wp.0 as u32 == SPI_SETWORKAREA.0 {
                 reposition_all();
@@ -2801,7 +2769,6 @@ pub fn settings_changed() {
             show(i, want);
         }
     }
-    st.sky.invalidate();
     unsafe { refresh_weather(st, foreground_bounds()) };
 }
 /// widget.<id>.on quando a pessoa nunca escolheu: os do Mac ligados; os novos (relógio digital, Lua, Notas,
@@ -2954,7 +2921,7 @@ pub fn foto(tela_w: f32, tela_h: f32, barra_h: f32, dock_h: f32, todos: bool) {
             // o vidro de trás (no Shell é o desfoque do DWM): um véu na tinta dele
             let est = ui::icon_style();
             let vidro = (est == "transparente" || est == "tingido") && !backdrop::current().reduce;
-            let veu = if st.dark || vidro { c(0.12, 0.12, 0.13, 0.55) } else if matches!(kind, Kind::Clock | Kind::Digital | Kind::Music) { c(0.96, 0.95, 1.0, 0.55) } else { c(1.0, 1.0, 1.0, 0.0) };
+            let veu = if st.dark || vidro { c(0.12, 0.12, 0.13, 0.55) } else if matches!(kind, Kind::Weather | Kind::Clock | Kind::Digital | Kind::Music) { c(0.96, 0.95, 1.0, 0.55) } else { c(1.0, 1.0, 1.0, 0.0) };
             if let Ok(br) = dc.CreateSolidColorBrush(&veu, None) {
                 dc.FillRoundedRectangle(&rr(rf(0.0, 0.0, ww_, hh_), widget_radius(), widget_radius()), &br);
             }
@@ -2967,6 +2934,7 @@ pub fn foto(tela_w: f32, tela_h: f32, barra_h: f32, dock_h: f32, todos: bool) {
 #[cfg(test)]
 mod testes {
     use super::*;
+    use comum::weather_sky::icon::Icon;
 
     #[test]
     fn cached_forecasts_belong_to_the_selected_location() {
