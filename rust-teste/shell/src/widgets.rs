@@ -2,17 +2,21 @@
 //! Ficam logo acima da área de trabalho (abaixo de todas as janelas), arrastáveis; posições em ajustes.txt.
 //! Medidas da referência (Sequoia, 0,72 px por pt): pequeno 170 × 170 pt, médio 356 × 170 pt, 16 pt entre eles,
 //! canto de 21 pt.
-//! The Weather widget shares the Weather app's sky. Other widgets use the theme's colors and glass.
+//! Weather uses a still sky or the user's glass style. Only the Weather app animates the sky.
 //! O tempo vem do Open-Meteo (sem chave), a cada 15 min, para a cidade em ajustes.txt (padrão: a do fuso do Windows);
 //! a última resposta fica em %APPDATA%\Shell\tempo.json para aparecer já ao ligar.
 //! Modo foto: --painel=widgets (lê o tempo.json, não busca nada nem grava).
 #![allow(dead_code)]
 
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::Mutex;
-use std::time::Instant;
 
-use comum::weather_sky::{self, Sky, SkyPhotos};
+use comum::weather_sky::icon::{draw_icon_ink, icon_of, sun, Icon};
+use comum::weather_sky::{self, Forecast, Hour, Observation, Report, Symbol};
+
+mod sky;
+#[cfg(feature = "weather-preview")]
+pub(crate) use sky::photo as weather_photo;
 use comum::windows::core::*;
 use comum::windows::Win32::Foundation::*;
 use comum::windows::Win32::Graphics::Direct2D::Common::*;
@@ -42,7 +46,6 @@ const WM_WX_READY: u32 = WM_APP + 60;
 const WM_WG_FRAME: u32 = WM_APP + 61;
 const WM_WG_DESK: u32 = WM_APP + 62;
 const WM_WG_MUSIC: u32 = WM_APP + 63;
-const TIMER_WEATHER_MOTION: usize = 3;
 const PI: f32 = std::f32::consts::PI;
 const PITCH: f32 = SMALL + GAP;
 const SPRING_RESPONSE: f32 = 0.40;
@@ -146,9 +149,7 @@ struct S {
     /// janela que recebe os relógios e a chegada do tempo
     timer: HWND,
     dark: bool,
-    weather_photos: SkyPhotos,
-    weather_animation: Option<(usize, Instant)>,
-    windows_reduce_motion: bool,
+    sky: sky::WidgetSky,
     placing: bool,
     last_minute: i32,
     drag: Option<usize>,
@@ -189,36 +190,31 @@ fn s() -> &'static mut S {
     SS.get().get_or_insert_with(|| S { last_minute: -1, target_rc: -1, target_row: -1, ..Default::default() })
 }
 // ---------------------------------------------------------------- tempo (Open-Meteo)
-#[derive(Clone, Copy, Default)]
-struct Hour {
-    t: f64,
-    temp: f32,
-    code: i32,
-    day: bool,
-    /// chance de chuva em % (precipitation_probability); -1 = sem o dado (tempo.json antigo)
-    chuva: i32,
-}
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct Weather {
     ok: bool,
     temp: f32,
     code: i32,
     day: bool,
-    wind: f32,
+    observation: Observation,
     hi: f32,
     lo: f32,
-    sunrise: [f64; 2],
-    sunset: [f64; 2],
     utc_offset: i32,
-    hours: Vec<Hour>,
+    hours: std::sync::Arc<[Hour]>,
 }
-impl Default for Weather {
-    fn default() -> Self {
-        Weather { ok: false, temp: 0.0, code: 0, day: true, wind: 0.0, hi: 0.0, lo: 0.0, sunrise: [0.0; 2], sunset: [0.0; 2], utc_offset: -3 * 3600, hours: Vec::new() }
+
+impl From<Forecast> for Weather {
+    fn from(f: Forecast) -> Self {
+        let Some(today) = f.days.first() else { return Self::default() };
+        Self {
+            ok: f.ok, temp: f.temp, code: f.code, day: f.day, observation: f.observation,
+            hi: today.hi, lo: today.lo, utc_offset: f.off as i32, hours: f.hours,
+        }
     }
 }
+
 static WX: Mutex<Option<Weather>> = Mutex::new(None);
-static FETCHING: AtomicBool = AtomicBool::new(false);
+static REQUEST: Mutex<Option<(String, String)>> = Mutex::new(None);
 fn wx() -> Weather {
     WX.lock().unwrap().clone().unwrap_or_default()
 }
@@ -290,6 +286,10 @@ fn cidade_padrao() -> (String, String, String) {
 }
 /// sem cidade: a do fuso do Windows
 fn city() -> String {
+    #[cfg(feature = "weather-preview")]
+    if weather_sky::preview::active().is_some() && ui::foto().is_some() {
+        return "Harbor Bay".into();
+    }
     if crate::foto::exemplo() {
         return "Cupertino".into();
     }
@@ -346,10 +346,11 @@ pub fn tempo_painel(n: usize) -> Option<TempoPainel> {
         .map(|hr| {
             let hh = local_minute_of_day(hr.t, w.utc_offset) / 60;
             let rotulo = if shell::hora12() { format!("{}{}", if hh % 12 == 0 { 12 } else { hh % 12 }, if hh < 12 { "AM" } else { "PM" }) } else { format!("{hh:02}:00") };
-            HoraPainel { rotulo, code: hr.code, dia: hr.day, temp: deg(hr.temp), chuva: hr.chuva }
+            HoraPainel { rotulo, code: hr.code, dia: hr.day, temp: deg(hr.temp), chuva: hr.probability }
         })
         .collect();
-    let tempestade = w.code >= 95 || horas.iter().any(|h| h.code >= 95);
+    let storm = |code| Report::from_code(code).symbol() == Symbol::Thunder;
+    let tempestade = storm(w.code) || horas.iter().any(|h| storm(h.code));
     let maxmin = tr("Máx.: %ld° Mín.: %ld°").replacen("%ld", &(tf_(w.hi).round() as i64).to_string(), 1).replacen("%ld", &(tf_(w.lo).round() as i64).to_string(), 1);
     Some(TempoPainel { cidade: city(), temp: deg(w.temp), code: w.code, dia: w.day, condicao: condition_of(w.code, w.day), maxmin, tempestade, horas })
 }
@@ -366,142 +367,90 @@ pub fn resumo_tempo() -> String {
     if !w.ok {
         return String::new();
     }
-    let c = w.code;
-    let cond = if c == 0 {
-        "clear sky"
-    } else if c <= 2 {
-        "partly cloudy"
-    } else if c == 3 {
-        "overcast"
-    } else if c <= 48 {
-        "fog"
-    } else if c <= 57 {
-        "drizzle"
-    } else if c <= 67 {
-        "rain"
-    } else if c <= 77 {
-        "snow"
-    } else if c <= 82 {
-        "rain showers"
-    } else if c <= 86 {
-        "snow showers"
-    } else {
-        "thunderstorm"
+    let report = Report::from_code(w.code);
+    let cond = match report.symbol() {
+        Symbol::Clear => "clear sky",
+        Symbol::MostlyClear | Symbol::Partial => "partly cloudy",
+        Symbol::Overcast => "overcast",
+        Symbol::Fog => "fog",
+        Symbol::Drizzle => "drizzle",
+        Symbol::Rain | Symbol::HeavyRain if report.showers => "rain showers",
+        Symbol::Rain => "rain",
+        Symbol::HeavyRain => "heavy rain",
+        Symbol::FreezingRain => "freezing rain",
+        Symbol::Snow if report.showers => "snow showers",
+        Symbol::Snow => "snow",
+        Symbol::Thunder => "thunderstorm",
+        Symbol::Unknown => "conditions unavailable",
     };
     let u = if unidade_f() { "°F" } else { "°C" };
     format!("Weather now in {}: {:.0}{u}, {cond}; today's high {:.0}{u}, low {:.0}{u}.", city(), tf_(w.temp), tf_(w.hi), tf_(w.lo))
 }
-fn section(j: &str, key: &str) -> String {
-    let Some(p) = j.find(&format!("\"{key}\":{{")) else { return String::new() };
-    let Some(p) = j[p..].find('{').map(|x| x + p) else { return String::new() };
-    let mut depth = 0;
-    for (i, c) in j[p..].char_indices() {
-        if c == '{' {
-            depth += 1;
-        } else if c == '}' {
-            depth -= 1;
-            if depth == 0 {
-                return j[p..p + i + 1].to_string();
-            }
-        }
-    }
-    String::new()
+fn location() -> (String, String) {
+    let (_, lat, lon) = cidade_padrao();
+    (shell::setting("tempoLat", &lat), shell::setting("tempoLon", &lon))
 }
-fn parse_num(s: &str) -> (f64, usize) {
-    let e = s.find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-' || c == '+' || c == 'e' || c == 'E')).unwrap_or(s.len());
-    (s[..e].parse().unwrap_or(f64::NAN), e)
+
+// Keep the original provider fields for old readers. The grid coordinates
+// in a response may differ from the city center, so remember the exact query.
+fn read_cache(body: &[u8], place: &(String, String)) -> Option<Weather> {
+    let doc: serde_json::Value = serde_json::from_slice(body.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(body)).ok()?;
+    let forecast = Forecast::from_document(&doc)?;
+    if let Some(saved) = doc.get("wacos_location") {
+        if *saved != serde_json::json!(place) { return None; }
+    } else if let Some((lat,lon)) = forecast.observation.coordinates {
+        // Legacy caches have only the nearest forecast grid point.
+        let dx = (lon - place.1.parse::<f64>().ok()? + 180.).rem_euclid(360.) - 180.;
+        if (lat - place.0.parse::<f64>().ok()?).abs() > 0.5 || dx.abs() > 0.5 { return None; }
+    }
+    Some(forecast.into())
 }
-fn number(s: &str, key: &str) -> f64 {
-    let Some(p) = s.find(&format!("\"{key}\":")) else { return f64::NAN };
-    let r = s[p + key.len() + 3..].trim_start();
-    if r.starts_with("null") {
-        return f64::NAN;
-    }
-    parse_num(r).0
-}
-fn array(s: &str, key: &str) -> Vec<f64> {
-    let mut v = Vec::new();
-    let Some(p) = s.find(&format!("\"{key}\":[")) else { return v };
-    let mut r = &s[s[p..].find('[').unwrap() + p + 1..];
-    loop {
-        r = r.trim_start_matches([' ', ',']);
-        if r.is_empty() || r.starts_with(']') {
-            break;
-        }
-        if let Some(x) = r.strip_prefix("null") {
-            v.push(f64::NAN);
-            r = x;
-            continue;
-        }
-        let (n, e) = parse_num(r);
-        if e == 0 {
-            break;
-        }
-        v.push(n);
-        r = &r[e..];
-    }
-    v
-}
-fn parse(j: &str) -> Option<Weather> {
-    let (cur, hr, dl) = (section(j, "current"), section(j, "hourly"), section(j, "daily"));
-    if cur.is_empty() || hr.is_empty() || dl.is_empty() {
-        return None;
-    }
-    let mut w = Weather::default();
-    let off = number(j, "utc_offset_seconds");
-    if !off.is_nan() {
-        w.utc_offset = off as i32;
-    }
-    w.temp = number(&cur, "temperature_2m") as f32;
-    let code = number(&cur, "weather_code");
-    w.code = if code.is_finite() { code as i32 } else { -1 };
-    w.day = number(&cur, "is_day") > 0.5;
-    w.wind = (number(&cur, "wind_speed_10m") as f32).max(0.0); // Older caches may omit wind speed.
-    let (t, tp, c, d) = (array(&hr, "time"), array(&hr, "temperature_2m"), array(&hr, "weather_code"), array(&hr, "is_day"));
-    let pp = array(&hr, "precipitation_probability");
-    for i in 0..t.len().min(tp.len()).min(c.len()).min(d.len()) {
-        let chuva = pp.get(i).filter(|v| !v.is_nan()).map(|v| v.round() as i32).unwrap_or(-1);
-        w.hours.push(Hour { t: t[i], temp: tp[i] as f32, code: c[i] as i32, day: d[i] > 0.5, chuva });
-    }
-    let (mx, mn, sr, ss) = (array(&dl, "temperature_2m_max"), array(&dl, "temperature_2m_min"), array(&dl, "sunrise"), array(&dl, "sunset"));
-    if mx.is_empty() || mn.is_empty() || sr.len() < 2 || ss.len() < 2 || w.temp.is_nan() {
-        return None;
-    }
-    w.hi = mx[0] as f32;
-    w.lo = mn[0] as f32;
-    for i in 0..2 {
-        w.sunrise[i] = sr[i];
-        w.sunset[i] = ss[i];
-    }
-    w.ok = true;
-    Some(w)
-}
+
 fn cache_path() -> String {
     format!("{}\\Shell\\tempo.json", std::env::var("APPDATA").unwrap_or_default())
 }
-fn fetch() {
-    if FETCHING.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    let (_, dlat, dlon) = cidade_padrao();
-    let (lat, lon) = (shell::setting("tempoLat", &dlat), shell::setting("tempoLon", &dlon));
+fn fetch(changed: bool) {
+    let place = location();
+    // A single worker coalesces repeated refreshes. If the location changes
+    // during a fetch, skip the old response and request the latest location.
+    let busy = {
+        let mut request = REQUEST.lock().unwrap();
+        if changed { *WX.lock().unwrap() = None; }
+        request.replace(place.clone()).is_some()
+    };
     let timer = s().timer.0 as isize;
+    if changed {
+        // Clear the previous city's text even when the next request fails.
+        unsafe { let _ = PostMessageW(HWND(timer as *mut _), WM_WX_READY, WPARAM(0), LPARAM(0)); }
+    }
+    if busy { return; }
     std::thread::spawn(move || {
-        let path = format!("/v1/forecast?latitude={lat}&longitude={lon}&current=temperature_2m,weather_code,is_day,wind_speed_10m&hourly=temperature_2m,weather_code,is_day,precipitation_probability&daily=temperature_2m_max,temperature_2m_min,sunrise,sunset&timezone=auto&forecast_days=3&timeformat=unixtime");
-        let body = comum::rede::get("api.open-meteo.com", &path, "ShellProprio/1.0", 256 * 1024).unwrap_or_default();
-        let txt = String::from_utf8_lossy(&body).to_string();
-        match parse(&txt) {
-            Some(w) => {
-                log!("widgets: tempo atualizado ({:.1}°, código {})", w.temp, w.code);
-                *WX.lock().unwrap() = Some(w);
-                let _ = std::fs::write(cache_path(), &body);
-                unsafe {
-                    let _ = PostMessageW(HWND(timer as *mut _), WM_WX_READY, WPARAM(0), LPARAM(0));
-                }
+        let mut location = place;
+        loop {
+            let path = weather_sky::forecast_path(&location.0, &location.1, 3);
+            let body = comum::rede::get("api.open-meteo.com", &path, "ShellProprio/1.0", 256 * 1024).unwrap_or_default();
+            let mut doc = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+            let result = Forecast::from_document(&doc).map(Weather::from);
+            let mut request = REQUEST.lock().unwrap();
+            if let Some(newer) = request.as_ref().filter(|p| **p != location) {
+                location = newer.clone();
+                continue;
             }
-            None => log!("widgets: não deu para buscar o tempo ({} bytes)", body.len()),
+            *request = None;
+            if let Some(w) = result {
+                log!("Weather updated ({:.1}°, code {})", w.temp, w.code);
+                *WX.lock().unwrap() = Some(w);
+                drop(request);
+                doc["wacos_location"] = serde_json::json!(location);
+                if let Ok(bytes) = serde_json::to_vec(&doc) {
+                    let _ = std::fs::write(cache_path(), bytes);
+                }
+                unsafe { let _ = PostMessageW(HWND(timer as *mut _), WM_WX_READY, WPARAM(0), LPARAM(0)); }
+            } else {
+                log!("Unable to update weather ({} bytes)", body.len());
+            }
+            break;
         }
-        FETCHING.store(false, Ordering::SeqCst);
     });
 }
 /// --exemplo: um dia de sol em Cupertino (23°, máxima 26°, mínima 14°), sem ler o tempo.json
@@ -515,82 +464,45 @@ fn tempo_exemplo() -> Weather {
             let hl = (((t + off as f64) / 3600.0).floor() as i64).rem_euclid(24) as f32;
             let temp = 20.0 + 6.0 * ((hl - 15.0) / 24.0 * std::f32::consts::TAU).cos();
             let day = (7.0..19.0).contains(&hl);
-            Hour { t, temp, code: if day && i % 7 == 3 { 1 } else { 0 }, day, chuva: 0 }
+            Hour { t, temp, code: if day && i % 7 == 3 { 1 } else { 0 }, day, probability: 0 }
         })
         .collect();
-    Weather { ok: true, temp: 23.0, code: 0, day: true, hi: 26.0, lo: 14.0, sunrise: [dia0 + 6.6 * 3600.0, dia0 + 86400.0 + 6.6 * 3600.0], sunset: [dia0 + 19.4 * 3600.0, dia0 + 86400.0 + 19.4 * 3600.0], utc_offset: off, hours, ..Weather::default() }
+    let observation = Observation {
+        report: Report::from_code(0), is_day: Some(true), offset: off,
+        solar: std::array::from_fn(|i| {
+            let t = dia0 + i as f64 * 86400.0;
+            Some((t + 6.6 * 3600.0, t + 19.4 * 3600.0))
+        }), ..Observation::default()
+    };
+    Weather { ok: true, temp: 23.0, code: 0, day: true, hi: 26.0, lo: 14.0, observation, utc_offset: off, hours }
 }
 fn load_cache() {
     if let Ok(b) = std::fs::read(cache_path()) {
-        if let Some(w) = parse(&String::from_utf8_lossy(&b)) {
+        if let Some(w) = read_cache(&b, &location()) {
             *WX.lock().unwrap() = Some(w);
         }
     }
 }
-#[derive(Clone, Copy, PartialEq)]
-enum Icon {
-    Sun,
-    Moon,
-    Partly,
-    PartlyNight,
-    Cloud,
-    Fog,
-    Drizzle,
-    Rain,
-    Snow,
-    Thunder,
-}
-fn icon_of(code: i32, day: bool) -> Icon {
-    match code {
-        0 => {
-            if day {
-                Icon::Sun
-            } else {
-                Icon::Moon
-            }
-        }
-        1 | 2 => {
-            if day {
-                Icon::Partly
-            } else {
-                Icon::PartlyNight
-            }
-        }
-        3 => Icon::Cloud,
-        45 | 48 => Icon::Fog,
-        51..=57 => Icon::Drizzle,
-        61..=67 | 80..=82 => Icon::Rain,
-        71..=77 | 85 | 86 => Icon::Snow,
-        c if c >= 95 => Icon::Thunder,
-        _ => Icon::Cloud,
-    }
-}
 fn condition_of(code: i32, day: bool) -> String {
-    tr(match code {
-        0 => {
-            if day {
-                "Ensolarado"
-            } else {
-                "Céu Limpo"
-            }
-        }
-        1 => {
-            if day {
-                "Predom. Ensolarado"
-            } else {
-                "Predom. Limpo"
-            }
-        }
-        2 => "Parcialmente Nublado",
-        3 => "Nublado",
-        45 | 48 => "Neblina",
-        51..=57 => "Garoa",
-        65 | 82 => "Chuva Forte",
-        66 | 67 => "Chuva Congelada",
-        61..=63 | 80 | 81 => "Chuva",
-        71..=77 | 85 | 86 => "Neve",
-        c if c >= 95 => "Tempestades",
-        _ => "Nublado",
+    #[cfg(feature = "weather-preview")]
+    if let Some(label) = weather_sky::preview::active().filter(|_| ui::em_foto()).and_then(|p| p.label.as_ref()) {
+        return label.clone();
+    }
+    tr(match Report::from_code(code).symbol() {
+        Symbol::Clear if day => "Ensolarado",
+        Symbol::Clear => "Céu Limpo",
+        Symbol::MostlyClear if day => "Predom. Ensolarado",
+        Symbol::MostlyClear => "Predom. Limpo",
+        Symbol::Partial => "Parcialmente Nublado",
+        Symbol::Overcast => "Nublado",
+        Symbol::Fog => "Neblina",
+        Symbol::Drizzle => "Garoa",
+        Symbol::HeavyRain => "Chuva Forte",
+        Symbol::FreezingRain => "Chuva Congelada",
+        Symbol::Rain => "Chuva",
+        Symbol::Snow => "Neve",
+        Symbol::Thunder => "Tempestades",
+        Symbol::Unknown => return "—".into(),
     })
 }
 /// hora local da cidade do tempo, a partir de um instante unix
@@ -605,6 +517,10 @@ fn hour_min(t: f64, off: i32) -> String {
     shell::hora(&st, false, true)
 }
 fn unix_now() -> f64 {
+    #[cfg(feature = "weather-preview")]
+    if let Some(p) = weather_sky::preview::active().filter(|_| ui::em_foto()) {
+        return p.utc;
+    }
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
 }
 // ---------------------------------------------------------------- desenho
@@ -657,28 +573,6 @@ fn combine(a: Option<ID2D1Geometry>, b: Option<ID2D1Geometry>, mode: D2D1_COMBIN
         p.cast().ok()
     }
 }
-fn circle(x: f32, y: f32, r: f32) -> Option<ID2D1Geometry> {
-    unsafe { ui::d2d().CreateEllipseGeometry(&ell(pt(x, y), r, r)).ok().and_then(|e| e.cast().ok()) }
-}
-/// nuvem do SF Symbols: três bolhas sobre uma base arredondada (s = tamanho do símbolo)
-fn cloud(cx: f32, cy: f32, s_: f32) -> Option<ID2D1Geometry> {
-    let base: Option<ID2D1Geometry> = unsafe { ui::d2d().CreateRoundedRectangleGeometry(&rr(rf(cx - 0.40 * s_, cy + 0.02 * s_, cx + 0.44 * s_, cy + 0.25 * s_), 0.115 * s_, 0.115 * s_)).ok().and_then(|g| g.cast().ok()) };
-    let g = combine(circle(cx - 0.19 * s_, cy + 0.05 * s_, 0.20 * s_), circle(cx + 0.04 * s_, cy - 0.06 * s_, 0.27 * s_), D2D1_COMBINE_MODE_UNION);
-    let g = combine(g, circle(cx + 0.26 * s_, cy + 0.08 * s_, 0.17 * s_), D2D1_COMBINE_MODE_UNION);
-    combine(g, base, D2D1_COMBINE_MODE_UNION)
-}
-fn moon(cx: f32, cy: f32, s_: f32) -> Option<ID2D1Geometry> {
-    combine(circle(cx, cy, 0.32 * s_), circle(cx + 0.19 * s_, cy - 0.13 * s_, 0.27 * s_), D2D1_COMBINE_MODE_EXCLUDE)
-}
-unsafe fn sun(dc: &Dc, br: &Br, st: Option<&ID2D1StrokeStyle>, cx: f32, cy: f32, s_: f32, cl: Cor) {
-    br.SetColor(&cl);
-    dc.FillEllipse(&ell(pt(cx, cy), 0.2 * s_, 0.2 * s_), br);
-    for i in 0..8 {
-        let a = i as f32 * PI / 4.0;
-        let (dx, dy) = (a.sin(), -a.cos());
-        dc.DrawLine(pt(cx + dx * 0.31 * s_, cy + dy * 0.31 * s_), pt(cx + dx * 0.44 * s_, cy + dy * 0.44 * s_), br, 0.075 * s_, st);
-    }
-}
 unsafe fn poly(pts: &[Ponto]) -> Option<ID2D1PathGeometry> {
     let p = ui::d2d().CreatePathGeometry().ok()?;
     let sk = p.Open().ok()?;
@@ -694,99 +588,17 @@ unsafe fn draw_icon(dc: &Dc, br: &Br, ic: Icon, cx: f32, cy: f32, s_: f32, mono:
 }
 /// o tempo na barra de menus (barra_clima): o mesmo desenho, monocromático na cor do texto da barra
 pub unsafe fn icone_clima(dc: &Dc, br: &Br, code: i32, day: bool, cx: f32, cy: f32, s_: f32, ink: Cor) {
-    let antes = br.GetColor();
     draw_icon_ink(dc, br, icon_of(code, day), cx, cy, s_, true, ink);
-    br.SetColor(&antes);
 }
 /// o painel do Tempo da barra de menus: o desenho colorido (sol amarelo, gotas azuis), com as nuvens na cor do texto
 pub unsafe fn icone_clima_cor(dc: &Dc, br: &Br, code: i32, day: bool, cx: f32, cy: f32, s_: f32, ink: Cor) {
-    let antes = br.GetColor();
     draw_icon_ink(dc, br, icon_of(code, day), cx, cy, s_, false, ink);
-    br.SetColor(&antes);
-}
-/// `ink`: a cor do que é branco no desenho (branco nos widgets; a cor do texto na barra de menus, com `mono`)
-#[allow(clippy::too_many_arguments)]
-unsafe fn draw_icon_ink(dc: &Dc, br: &Br, ic: Icon, cx: f32, cy: f32, s_: f32, mono: bool, ink: Cor) {
-    let st = round_caps();
-    let st = st.as_ref();
-    let yellow = if mono { ink } else { c(1.0, 0.84, 0.04, 1.0) };
-    let drop = if mono { ink } else { c(0.39, 0.78, 1.0, 1.0) };
-    let fill = |g: Option<ID2D1Geometry>, cl: Cor| {
-        if let Some(g) = g {
-            br.SetColor(&cl);
-            dc.FillGeometry(&g, br, None);
-        }
-    };
-    let ccy = cy - 0.12 * s_; // nuvem mais alta quando tem algo caindo embaixo
-    match ic {
-        Icon::Sun => sun(dc, br, st, cx, cy, s_, yellow),
-        Icon::Moon => fill(moon(cx, cy, s_), ink),
-        Icon::Partly => {
-            sun(dc, br, st, cx - 0.14 * s_, cy - 0.14 * s_, 0.78 * s_, yellow);
-            fill(cloud(cx + 0.08 * s_, cy + 0.06 * s_, 0.82 * s_), ink);
-        }
-        Icon::PartlyNight => {
-            fill(moon(cx - 0.14 * s_, cy - 0.16 * s_, 0.72 * s_), ink);
-            fill(cloud(cx + 0.08 * s_, cy + 0.06 * s_, 0.82 * s_), ink);
-        }
-        Icon::Cloud => fill(cloud(cx, cy, s_), ink),
-        Icon::Fog => {
-            fill(cloud(cx, cy - 0.1 * s_, 0.88 * s_), ink);
-            br.SetColor(&if mono { ink } else { c(1.0, 1.0, 1.0, 0.85) });
-            dc.DrawLine(pt(cx - 0.36 * s_, cy + 0.28 * s_), pt(cx + 0.36 * s_, cy + 0.28 * s_), br, 0.07 * s_, st);
-            dc.DrawLine(pt(cx - 0.26 * s_, cy + 0.40 * s_), pt(cx + 0.30 * s_, cy + 0.40 * s_), br, 0.07 * s_, st);
-        }
-        Icon::Drizzle | Icon::Rain | Icon::Snow | Icon::Thunder => {
-            fill(cloud(cx, ccy, 0.92 * s_), ink);
-            br.SetColor(&if ic == Icon::Snow { ink } else { drop });
-            if ic == Icon::Thunder {
-                let pts = [pt(cx + 0.02 * s_, cy + 0.12 * s_), pt(cx - 0.12 * s_, cy + 0.33 * s_), pt(cx - 0.01 * s_, cy + 0.33 * s_), pt(cx - 0.06 * s_, cy + 0.50 * s_), pt(cx + 0.12 * s_, cy + 0.26 * s_), pt(cx + 0.01 * s_, cy + 0.26 * s_)];
-                if let Some(p) = poly(&pts) {
-                    br.SetColor(&yellow);
-                    dc.FillGeometry(&p, br, None);
-                }
-                return;
-            }
-            for i in -1..=1 {
-                let (x, y) = (cx + i as f32 * 0.19 * s_, cy + 0.22 * s_);
-                match ic {
-                    Icon::Rain => dc.DrawLine(pt(x + 0.04 * s_, y), pt(x - 0.04 * s_, y + 0.2 * s_), br, 0.075 * s_, st),
-                    Icon::Drizzle => {
-                        dc.FillEllipse(&ell(pt(x, y + 0.06 * s_), 0.045 * s_, 0.045 * s_), br);
-                        dc.FillEllipse(&ell(pt(x - 0.04 * s_, y + 0.2 * s_), 0.045 * s_, 0.045 * s_), br);
-                    }
-                    _ => dc.FillEllipse(&ell(pt(x, y + 0.12 * s_ + if i == 0 { 0.06 * s_ } else { 0.0 }), 0.06 * s_, 0.06 * s_), br),
-                }
-            }
-        }
-    }
 }
 unsafe fn gradient(dc: &Dc, y0: f32, y1: f32, a: Cor, b: Cor) -> Option<ID2D1LinearGradientBrush> {
     let stops = [D2D1_GRADIENT_STOP { position: 0.0, color: a }, D2D1_GRADIENT_STOP { position: 1.0, color: b }];
     let rt: ID2D1RenderTarget = dc.cast().ok()?;
     let sc = rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP).ok()?;
     dc.CreateLinearGradientBrush(&D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: pt(0.0, y0), endPoint: pt(0.0, y1) }, None, &sc).ok()
-}
-/// Draw the Weather app's sky within the widget's rounded corners.
-unsafe fn weather_background(dc: &Dc, photos: &mut SkyPhotos, area: RectF, wx: &Weather, seconds: f32, opacity: f32) {
-    let Ok(target) = dc.cast::<ID2D1RenderTarget>() else { return };
-    let radius = widget_radius();
-    let Ok(shape) = ui::d2d().CreateRoundedRectangleGeometry(&rr(area, radius, radius)) else { return };
-    let Ok(mask) = shape.cast::<ID2D1Geometry>() else { return };
-    let layer = D2D1_LAYER_PARAMETERS {
-        contentBounds: area,
-        geometricMask: std::mem::ManuallyDrop::new(Some(mask)),
-        maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-        maskTransform: mat::ident(),
-        opacity,
-        opacityBrush: std::mem::ManuallyDrop::new(None),
-        layerOptions: D2D1_LAYER_OPTIONS_NONE,
-    };
-    target.PushLayer(&layer, None);
-    drop(std::mem::ManuallyDrop::into_inner(layer.geometricMask));
-    let sky = if wx.ok { Sky::from_code(wx.code) } else { Sky::Unknown };
-    photos.draw(&target, area, sky, wx.day, seconds, wx.wind);
-    target.PopLayer();
 }
 /// mostrador analógico (relógio e relógio mundial)
 #[allow(clippy::too_many_arguments)]
@@ -994,7 +806,8 @@ unsafe fn paint_world(dc: &Dc, br: &Br, st: Option<&ID2D1StrokeStyle>, w_: f32, 
 }
 // ---------------------------------------------------------------- tempo
 unsafe fn paint_weather(dc: &Dc, br: &Br, w_: f32, h: f32, dark: bool, wx: &Weather) {
-    let city = city();
+    let max_city = if w_ < SMALL + 1.0 { w_ - 30.0 } else { w_ - 90.0 };
+    let city = corta(&city(), if w_ < SMALL + 1.0 { 14.0 } else { 15.0 }, DWRITE_FONT_WEIGHT_SEMI_BOLD, max_city);
     let deg = |v: f32| format!("{}°", tf_(v).round() as i64);
     let temp = if wx.ok { deg(wx.temp) } else { "--°".to_string() };
     let maxmin = || tr("Máx.: %ld° Mín.: %ld°").replacen("%ld", &(tf_(wx.hi).round() as i64).to_string(), 1).replacen("%ld", &(tf_(wx.lo).round() as i64).to_string(), 1);
@@ -1008,7 +821,11 @@ unsafe fn paint_weather(dc: &Dc, br: &Br, w_: f32, h: f32, dark: bool, wx: &Weat
             return;
         }
         draw_icon(dc, br, icon_of(wx.code, wx.day), 27.0, 104.0, 18.0, dark);
-        txt(dc, br, &condition_of(wx.code, wx.day), 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, rf(16.0, 118.0, w_ - 10.0, 136.0), WHITE, false);
+        let condition = condition_of(wx.code, wx.day);
+        let measured = width(&condition, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD).max(1.0);
+        let size = (12.0 * (w_ - 28.0) / measured).clamp(10.0, 12.0);
+        let condition = corta(&condition, size, DWRITE_FONT_WEIGHT_SEMI_BOLD, w_ - 26.0);
+        txt(dc, br, &condition, size, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, rf(16.0, 118.0, w_ - 10.0, 136.0), WHITE, false);
         txt(dc, br, &maxmin(), 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, rf(16.0, 136.0, w_ - 10.0, 154.0), WHITE, false);
         return;
     }
@@ -1027,7 +844,8 @@ unsafe fn paint_weather(dc: &Dc, br: &Br, w_: f32, h: f32, dark: bool, wx: &Weat
         return;
     }
     draw_icon(dc, br, icon_of(wx.code, wx.day), w_ - 26.0, 24.0, 22.0, dark);
-    txt(dc, br, &condition_of(wx.code, wx.day), 13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING, rf(120.0, 38.0, w_ - 17.0, 56.0), WHITE, false);
+    let condition = corta(&condition_of(wx.code, wx.day), 13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, w_ - 144.0);
+    txt(dc, br, &condition, 13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING, rf(120.0, 38.0, w_ - 17.0, 56.0), WHITE, false);
     txt(dc, br, &maxmin(), 13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING, rf(120.0, 57.0, w_ - 17.0, 75.0), WHITE, false);
     // próximas horas: 6 no médio, 18 (três fileiras) no grande
     let now = unix_now();
@@ -1200,16 +1018,7 @@ fn quando_curto(min: i64) -> String {
     }
 }
 // ---------------------------------------------------------------- fase da Lua
-/// (fração iluminada 0..1, idade 0..1: 0 = nova, 0,5 = cheia), pelo método curto do Meeus (cap. 48), sem rede
-fn lua(unix: f64) -> (f64, f64) {
-    let t = (unix / 86400.0 + 2440587.5 - 2451545.0) / 36525.0;
-    let r = |g: f64| g.to_radians();
-    let d = 297.8501921 + 445267.1114034 * t; // elongação média
-    let m = 357.5291092 + 35999.0502909 * t; // anomalia do Sol
-    let mp = 134.9633964 + 477198.8675055 * t; // anomalia da Lua
-    let i = 180.0 - d - 6.289 * r(mp).sin() + 2.100 * r(m).sin() - 1.274 * r(2.0 * d - mp).sin() - 0.658 * r(2.0 * d).sin() - 0.214 * r(2.0 * mp).sin() - 0.110 * r(d).sin();
-    ((1.0 + r(i).cos()) / 2.0, (180.0 - i).rem_euclid(360.0) / 360.0)
-}
+use weather_sky::moon_phase as lua;
 /// a próxima vez (unix) em que a idade passa por `alvo` (0 nova, 0,5 cheia), de hora em hora
 fn lua_proxima(agora: f64, alvo: f64) -> f64 {
     let f = |u: f64| (lua(u).1 - alvo).rem_euclid(1.0);
@@ -1713,29 +1522,21 @@ unsafe fn paint_sun(dc: &Dc, br: &Br, st: Option<&ID2D1StrokeStyle>, w_: f32, h:
         }
     }
     let now = unix_now();
-    let (mut to_sunset, mut ev, mut other) = (false, 0.0, 0.0);
-    if wx.ok {
-        if now < wx.sunrise[0] {
-            ev = wx.sunrise[0];
-            other = wx.sunset[0];
-        } else if now < wx.sunset[0] {
-            to_sunset = true;
-            ev = wx.sunset[0];
-            other = wx.sunrise[1];
-        } else {
-            ev = wx.sunrise[1];
-            other = wx.sunset[1];
-        }
-    }
+    let sky = wx.observation.solar;
+    let (to_sunset, ev, other) = match sky[0] {
+        Some((rise, set)) if now < rise => (false, Some(rise), Some(set)),
+        Some((_, set)) if now < set => (true, Some(set), sky[1].map(|times| times.0)),
+        _ => (false, sky[1].map(|times| times.0), sky[1].map(|times| times.1)),
+    };
     // cabeçalho
     let hx = 16.0;
     sun(dc, br, st, hx + 6.0, 22.0, 13.0, WHITE);
     txt(dc, br, &tr(if to_sunset { "PÔR DO SOL" } else { "NASCER DO SOL" }), 11.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, rf(hx + 16.0, 14.0, w_, 30.0), c(1.0, 1.0, 1.0, 0.92), false);
-    txt(dc, br, &if wx.ok { hour_min(ev, wx.utc_offset) } else { "--:--".into() }, 30.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, rf(hx - 1.0, 32.0, w_, 68.0), WHITE, true);
+    txt(dc, br, &ev.map_or_else(|| "--:--".into(), |t| hour_min(t, wx.utc_offset)), 30.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, rf(hx - 1.0, 32.0, w_, 68.0), WHITE, true);
     // curva do dia: meia-noite embaixo, meio-dia em cima; a linha do horizonte passa no nascer do sol
     let (cy, a) = (104.0f32, 18.0f32);
     let y_of = |u: f32| cy + a * (2.0 * PI * u).cos();
-    let horizon = if wx.ok { y_of(local_minute_of_day(wx.sunrise[0], wx.utc_offset) as f32 / 1440.0) } else { cy };
+    let horizon = sky[0].map_or(cy, |(rise, _)| y_of(local_minute_of_day(rise, wx.utc_offset) as f32 / 1440.0));
     br.SetColor(&c(1.0, 1.0, 1.0, 0.35));
     dc.DrawLine(pt(0.0, horizon), pt(w_, horizon), br, 1.0, None);
     for pass in 0..2 {
@@ -1754,7 +1555,7 @@ unsafe fn paint_sun(dc: &Dc, br: &Br, st: Option<&ID2D1StrokeStyle>, w_: f32, h:
         dc.DrawGeometry(&p, br, 2.0, st);
         dc.PopAxisAlignedClip();
     }
-    if wx.ok {
+    if let Some(other) = other {
         let u = local_minute_of_day(now, wx.utc_offset) as f32 / 1440.0;
         let (x, y) = (w_ * u, y_of(u));
         br.SetColor(&c(1.0, 1.0, 1.0, 0.25));
@@ -1777,7 +1578,7 @@ fn scale_of(h: HWND) -> f32 {
 unsafe fn draw_widget(dc: &Dc, kind: Kind, w_: f32, h: f32, glass: bool) -> (bool, Cor) {
     let st = s();
     let Ok(br) = dc.CreateSolidColorBrush(&WHITE, None) else { return (false, WHITE) };
-    let caps = round_caps();
+    let caps = if matches!(kind, Kind::World | Kind::Clock | Kind::Sun) { round_caps() } else { None };
     let caps = caps.as_ref();
     let est = ui::icon_style(); // Tahoe/Golden Gate: Aparência > Estilo de ícones e widgets
     // só há vidro de verdade com o backdrop ligado e sem "Reduzir transparência" (com ela a tinta vira cor sólida e o
@@ -1794,11 +1595,11 @@ unsafe fn draw_widget(dc: &Dc, kind: Kind, w_: f32, h: f32, glass: bool) -> (boo
         Kind::World => paint_world(dc, &br, caps, w_, h, dark),
         Kind::Weather => {
             let wx = wx();
-            ceu = wx.ok || !dark;
-            if ceu {
-                let seconds = st.weather_animation.map_or(0.0, |(_, start)| start.elapsed().as_secs_f32());
-                let opacity = if st.vidro_widgets { 0.62 } else { 1.0 };
-                weather_background(dc, &mut st.weather_photos, rf(0.0, 0.0, w_, h), &wx, seconds, opacity);
+            if st.vidro_widgets {
+                st.sky.release();
+            } else {
+                ceu = true;
+                st.sky.draw(dc, rf(0.0, 0.0, w_, h), &wx, est == "escuro");
             }
             paint_weather(dc, &br, w_, h, dark, &wx);
         }
@@ -1841,9 +1642,6 @@ unsafe fn draw_widget(dc: &Dc, kind: Kind, w_: f32, h: f32, glass: bool) -> (boo
     (dark, tint)
 }
 fn paint(i: usize) {
-    paint_frame(i, true);
-}
-fn paint_frame(i: usize, update_backdrop: bool) {
     let st = s();
     let wd = &mut st.w[i];
     if !wd.on || wd.wnd.0.is_null() {
@@ -1857,7 +1655,7 @@ fn paint_frame(i: usize, update_backdrop: bool) {
     let (kind, ww_, hh_, glass, back) = (wd.kind, wpx as f32 / sc, hpx as f32 / sc, wd.glass, wd.back);
     let (_, tint) = unsafe { draw_widget(&dc, kind, ww_, hh_, glass) };
     ui::gpu_end(&mut s().w[i].s);
-    if glass && update_backdrop {
+    if glass {
         backdrop::set(back, wpx as f32, hpx as f32, widget_radius() * sc, tint);
         if kind == Kind::Weather {
             // o céu opaco do Tempo não precisa do vidro: a borda serrilhada dele, somada à do céu, escurecia os quatro cantos
@@ -1892,7 +1690,7 @@ fn workspace_enter_curves(stagger_idx: usize) -> ([f32; MAX_ENTER_CURVE_LEN], [f
 }
 
 pub fn workspace_enter() {
-    let reduce = !anim::workspace_anims() || s().windows_reduce_motion || weather_sky::windows_reduces_motion();
+    let reduce = !anim::workspace_anims() || weather_sky::windows_reduces_motion();
     let step_ms = 16.0 * anim::velocidade().max(0.5);
     for (i, widget) in s().w.iter().filter(|w| w.on && !w.wnd.0.is_null() && unsafe { IsWindowVisible(w.wnd) }.as_bool()).enumerate() {
         let scale = ui::scale(widget.wnd);
@@ -2360,6 +2158,9 @@ fn show(i: usize, on: bool) {
             let _ = ShowWindow(st.w[i].wnd, SW_HIDE);
             let _ = ShowWindow(st.w[i].back, SW_HIDE);
         }
+        if !on && st.w[i].kind == Kind::Weather {
+            st.sky = sky::WidgetSky::default();
+        }
     }
 }
 /// tamanho (issue #39): widget.<id>.tam = p, m ou g. O Nascer do Sol e a Lua não têm o grande.
@@ -2818,28 +2619,23 @@ unsafe fn covered(window: HWND, foreground: Option<RECT>) -> bool {
     })
 }
 
-unsafe fn sync_weather_animation(st: &mut S, foreground: Option<RECT>) {
-    if st.timer.0.is_null() {
+// Piggyback on the existing desktop minute tick. A covered clock can reset
+// last_minute every second, so Weather tracks its own last successful update.
+unsafe fn refresh_weather(st: &mut S, foreground: Option<RECT>) {
+    if !st.sky.needs_paint((unix_now() / 60.0) as i64, st.dark) {
         return;
     }
-    let moving = !st.windows_reduce_motion && !anim::reduce_motion()
-        && WX.lock().unwrap().as_ref().is_some_and(|w| w.ok && Sky::from_code(w.code).moves(w.day));
-    let visible = if moving {
-        st.w.iter().position(|w| w.kind == Kind::Weather && w.on && IsWindowVisible(w.wnd).as_bool() && !covered(w.wnd, foreground))
-    } else {
-        None
-    };
-    match (st.weather_animation, visible) {
-        (None, Some(i)) => {
-            if SetTimer(st.timer, TIMER_WEATHER_MOTION, 40, None) != 0 {
-                st.weather_animation = Some((i, Instant::now()));
-            }
+    for i in 0..st.w.len() {
+        let w = &st.w[i];
+        if w.kind != Kind::Weather || !w.on {
+            continue;
         }
-        (Some(_), None) => {
-            let _ = KillTimer(st.timer, TIMER_WEATHER_MOTION);
-            st.weather_animation = None;
+        if crate::jogo::vidro_pausado() || !IsWindowVisible(w.wnd).as_bool() || covered(w.wnd, foreground) {
+            st.sky.invalidate();
+            st.sky.release();
+            continue;
         }
-        _ => {}
+        paint(i);
     }
 }
 
@@ -2861,10 +2657,15 @@ unsafe extern "system" fn timer_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             }
             LRESULT(0)
         }
+        WM_DESTROY if h == st.timer => {
+            st.sky = sky::WidgetSky::default();
+            LRESULT(0)
+        }
         WM_WX_READY => {
-            sync_weather_animation(st, foreground_bounds());
+            st.sky.invalidate();
+            refresh_weather(st, foreground_bounds());
             for i in 0..st.w.len() {
-                if st.w[i].kind == Kind::Weather || st.w[i].kind == Kind::Sun {
+                if st.w[i].kind == Kind::Sun {
                     paint(i);
                 }
             }
@@ -2900,7 +2701,7 @@ unsafe extern "system" fn timer_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             // a janela da frente cobre o widget inteiro (app maximizado ou em tela cheia): os ponteiros não são vistos,
             // então não pinta a cada segundo; descoberto, o próximo tique pinta tudo
             let frente = foreground_bounds();
-            sync_weather_animation(st, frente);
+            refresh_weather(st, frente);
             // Notas e Lembretes: o app gravou (troca o arquivo por um .tmp, a pasta muda de hora): pinta já
             let (mut mud_n, mut mud_l) = (false, false);
             if st.w.iter().any(|w| w.on && w.kind == Kind::Notes) {
@@ -2924,6 +2725,7 @@ unsafe extern "system" fn timer_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                 }
                 // o digital sem segundos só muda na virada do minuto (all)
                 let k = st.w[i].kind;
+                if k == Kind::Weather { continue; }
                 if widget_due(k, st.w[i].pending_paint, all, mud_n, mud_l) {
                     st.w[i].pending_paint = covered(st.w[i].wnd, frente);
                     if !st.w[i].pending_paint {
@@ -2934,13 +2736,7 @@ unsafe extern "system" fn timer_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             LRESULT(0)
         }
         WM_TIMER if wp.0 == 2 => {
-            fetch();
-            LRESULT(0)
-        }
-        WM_TIMER if wp.0 == TIMER_WEATHER_MOTION => {
-            if let Some((i, _)) = st.weather_animation {
-                paint_frame(i, false); // Skip repainting the glass and other widgets.
-            }
+            fetch(false);
             LRESULT(0)
         }
         WM_DISPLAYCHANGE => {
@@ -2948,8 +2744,8 @@ unsafe extern "system" fn timer_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             LRESULT(0)
         }
         WM_SETTINGCHANGE => {
-            st.windows_reduce_motion = weather_sky::windows_reduces_motion();
-            sync_weather_animation(st, foreground_bounds());
+            st.sky.invalidate();
+            refresh_weather(st, foreground_bounds());
             if wp.0 as u32 == SPI_SETWORKAREA.0 {
                 reposition_all();
             }
@@ -2977,13 +2773,13 @@ pub fn edit_menu(p: POINT) {
 pub fn settings_changed() {
     let st = s();
     // a cidade do tempo mudou (Tempo > Usar como Meu Local, ou "Editar Local…" do widget): busca já
-    let (_, dlat, dlon) = cidade_padrao();
-    let place = format!("{},{}", shell::setting("tempoLat", &dlat), shell::setting("tempoLon", &dlon));
+    let (lat, lon) = location();
+    let place = format!("{lat},{lon}");
     if place != st.last_place {
         let first = st.last_place.is_empty();
         st.last_place = place;
         if !first {
-            fetch();
+            fetch(true);
         }
     }
     // as cidades (app Relógio) ou o formato da hora mudaram: os relógios pintam já
@@ -3005,7 +2801,8 @@ pub fn settings_changed() {
             show(i, want);
         }
     }
-    unsafe { sync_weather_animation(st, foreground_bounds()) };
+    st.sky.invalidate();
+    unsafe { refresh_weather(st, foreground_bounds()) };
 }
 /// widget.<id>.on quando a pessoa nunca escolheu: os do Mac ligados; os novos (relógio digital, Lua, Notas,
 /// Lembretes, Tocando Agora) desligados
@@ -3047,7 +2844,6 @@ pub fn create(hi: HINSTANCE) -> bool {
     }
     st.w = lista();
     st.dark = ui::dark();
-    st.windows_reduce_motion = weather_sky::windows_reduces_motion();
     load_cache();
     for i in 0..st.w.len() {
         unsafe {
@@ -3094,7 +2890,7 @@ pub fn create(hi: HINSTANCE) -> bool {
         let _ = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(on_foreground), 0, 0, WINEVENT_OUTOFCONTEXT);
     }
     settings_changed(); // guarda o lugar atual do tempo
-    fetch();
+    fetch(false);
     log!("widgets: {} na mesa (tempo de {})", st.w.len(), city());
     true
 }
@@ -3171,6 +2967,36 @@ pub fn foto(tela_w: f32, tela_h: f32, barra_h: f32, dock_h: f32, todos: bool) {
 #[cfg(test)]
 mod testes {
     use super::*;
+
+    #[test]
+    fn cached_forecasts_belong_to_the_selected_location() {
+        let mut doc = serde_json::json!({
+            "current":{"temperature_2m":4,"weather_code":73},
+            "hourly":{"time":[]},
+            "daily":{"time":[0],"temperature_2m_max":[6],"temperature_2m_min":[-1]},
+            "latitude":37.30, "longitude":-122.0
+        });
+        let here = ("37.32".into(), "-122.03".into());
+        let there = ("51.5".into(), "-0.1".into());
+        let read = |doc: &serde_json::Value, p| read_cache(doc.to_string().as_bytes(), p);
+        assert_eq!(read(&doc,&here).unwrap().code,73);
+        assert!(read(&doc,&there).is_none());
+        doc["wacos_location"] = serde_json::json!(here);
+        assert!(read(&doc,&here).is_some());
+        assert!(read(&doc,&("37.33".into(), "-122.03".into())).is_none());
+        assert!(read_cache(b"{",&here).is_none());
+    }
+
+    #[test]
+    fn unknown_codes_do_not_raise_storm_alerts() {
+        for code in [-1, 60, 76, 98, 190] {
+            assert!(icon_of(code, true) == Icon::Unknown);
+            assert_eq!(condition_of(code, false), "—");
+        }
+        assert!(icon_of(99, false) == Icon::Thunder);
+        assert!(icon_of(86, true) == Icon::Snow);
+        assert!(icon_of(67, true) == Icon::Rain);
+    }
 
     #[test]
     fn cidades_do_relogio_mundial() {

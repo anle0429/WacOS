@@ -481,6 +481,12 @@ fn foto_target() {
 }
 
 pub fn begin_paint() -> bool {
+    begin_paint_with_options(D2D1_PRESENT_OPTIONS_NONE)
+}
+
+/// Presentation options apply when creating a window target. Keep the same
+/// choice for its lifetime. Photo mode always uses the existing WIC target.
+pub fn begin_paint_with_options(options: D2D1_PRESENT_OPTIONS) -> bool {
     foto_target();
     let st = s();
     unsafe {
@@ -499,7 +505,7 @@ pub fn begin_paint() -> bool {
             let hp = D2D1_HWND_RENDER_TARGET_PROPERTIES {
                 hwnd: st.wnd,
                 pixelSize: D2D_SIZE_U { width: r.right.max(1) as u32, height: r.bottom.max(1) as u32 },
-                presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+                presentOptions: options,
             };
             if let Ok(h) = d2d().CreateHwndRenderTarget(&props, &hp) {
                 st.hbr = h.CreateSolidColorBrush(&col(0.0, 0.0, 0.0, 1.0), None).ok();

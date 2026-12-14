@@ -10,6 +10,9 @@ build = "../recursos/build.rs"
 name = "WacOSShell"
 path = "src/main.rs"
 
+[features]
+weather-preview = ["comum/weather-preview"]
+
 [dependencies]
 comum = { package = "wacos-comum", path = "../comum" }
 windows-core = "0.58"

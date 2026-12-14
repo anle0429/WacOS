@@ -70,6 +70,11 @@ pub fn rodar(out: &str, args: &[String]) -> Result<()> {
     if !ui::init() {
         return Err(E_FAIL.into());
     }
+    #[cfg(feature = "weather-preview")]
+    if let Some(p) = comum::weather_sky::preview::active() {
+        let scale = val(args, "--escala=").and_then(|s| s.parse().ok()).unwrap_or(1.0);
+        return crate::widgets::weather_photo(out, p, scale);
+    }
     let (w, h) = val(args, "--tamanho=").and_then(|t| t.split_once('x')).and_then(|(a, b)| Some((a.parse::<f32>().ok()?, b.parse::<f32>().ok()?))).unwrap_or((1440.0, 900.0));
     let sc: f32 = val(args, "--escala=").and_then(|v| v.parse().ok()).unwrap_or(1.0);
     ui::foto_begin((w * sc) as u32, (h * sc) as u32, sc)?;

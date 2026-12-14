@@ -1642,12 +1642,12 @@ unsafe fn nuvem(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, c: Ponto, k:
 }
 /// o ícone do tempo, animado em laço suave (pedido de 01/12/2026): as nuvens andam devagar, o sol gira e pulsa, a chuva
 /// e a neve caem, o raio pisca na tempestade, a névoa escorre e, à noite, a lua brilha com estrelinhas piscando.
-/// Códigos WMO do Open-Meteo: 0 limpo, 1-2 poucas nuvens, 3 nublado, 45/48 névoa, 51-67 e 80-82 chuva, 71-77 e 85-86
-/// neve, 95+ tempestade
 unsafe fn icone_tempo(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, c: Ponto, code: i32, dia: bool) {
     let t = if anim::reduce_motion() || s().foto.is_some() { 1.3 } else { (anim::now() / 1000.0) as f32 };
     let pi = std::f32::consts::PI;
-    let claro = code <= 2;
+    use comum::weather_sky::{Report, Symbol};
+    let symbol = Report::from_code(code).symbol();
+    let claro = matches!(symbol, Symbol::Clear | Symbol::MostlyClear | Symbol::Partial);
     let deriva = (t * 0.5).sin() * 2.2;
     // o astro (sol ou lua), sozinho ou atrás da nuvem
     let astro = |dx: f32, dy: f32, k: f32| {
@@ -1675,7 +1675,7 @@ unsafe fn icone_tempo(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, c: Pon
         }
     };
     if claro {
-        if code == 0 {
+        if symbol == Symbol::Clear {
             astro(0.0, 0.0, 1.0);
         } else {
             astro(-4.0, -4.0, 0.9);
@@ -1683,10 +1683,10 @@ unsafe fn icone_tempo(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, c: Pon
         }
         return;
     }
-    let neve = (71..=77).contains(&code) || (85..=86).contains(&code);
-    let chuva = (51..=67).contains(&code) || (80..=82).contains(&code) || code >= 95;
-    let nevoa = (45..=48).contains(&code);
-    let tempestade = code >= 95;
+    let neve = symbol == Symbol::Snow;
+    let chuva = matches!(symbol, Symbol::Drizzle | Symbol::Rain | Symbol::HeavyRain | Symbol::FreezingRain | Symbol::Thunder);
+    let nevoa = symbol == Symbol::Fog;
+    let tempestade = symbol == Symbol::Thunder;
     // tempestade: a nuvem fica mais escura e pisca com o raio
     let flash = if tempestade { let f = t % 3.2; if f < 0.08 || (0.18..0.24).contains(&f) { 1.0 } else { 0.0 } } else { 0.0 };
     if flash > 0.0 {

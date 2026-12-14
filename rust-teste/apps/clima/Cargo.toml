@@ -10,5 +10,8 @@ build = "../../recursos/build.rs"
 name = "WacOSWeather"
 path = "src/main.rs"
 
+[features]
+weather-preview = ["comum/weather-preview"]
+
 [dependencies]
 comum = { package = "wacos-comum", path = "../../comum" }

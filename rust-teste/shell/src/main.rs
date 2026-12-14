@@ -141,6 +141,11 @@ fn instala_panico() {
 fn main() {
     instala_panico();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(feature = "weather-preview")]
+    if args.iter().any(|a| a.starts_with("--weather=")) && !args.iter().any(|a| a.starts_with("--foto=")) {
+        // A malformed widget preview must never start a desktop Shell.
+        std::process::exit(2);
+    }
     if let Some(r) = ajudante::rodar(&args) {
         std::process::exit(r);
     }
