@@ -1,8 +1,9 @@
 # Weather scenes
 
 Weather draws its sky with the [native renderer](../../comum/src/weather_sky.rs). The desktop widget shares the forecast model and uses the regular Shell widget backdrop.
-The app owns its list of cities, search and refresh cycle. Shell owns the desktop
-widgets, the saved forecast and the existing menu bar, Island and Siri readings.
+The app owns its list of cities and search. Shell owns the desktop widgets and
+the existing menu bar, Island and Siri readings. Both processes use the same
+cached forecast for My Location.
 The two processes do not share graphics resources.
 
 ## Preview on Windows
@@ -50,8 +51,9 @@ destination forecast using the selected Shell style.
 
 The shared [forecast parser](../../comum/src/weather_sky/forecast.rs) requests
 [Open-Meteo](https://open-meteo.com/en/docs) data in the existing metric units,
-with Unix times, automatic time zone selection and the original forecast horizons
-of ten days in Weather and three in Shell. Only the UI converts temperatures.
+with Unix times and automatic time zone selection. Weather and Shell share one
+ten-day response for My Location. The app fetches other cities separately.
+Only the UI converts temperatures.
 Interval totals become hourly rates using the reported interval in seconds.
 Rain and showers contribute millimeters, snow contributes centimeters.
 A missing interval leaves the rate unset. Malformed optional samples are

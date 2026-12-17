@@ -3,6 +3,7 @@
 mod budget;
 mod condition;
 mod forecast;
+pub mod home;
 mod foreground;
 pub mod icon;
 mod layers;

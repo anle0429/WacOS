@@ -186,6 +186,7 @@ struct S {
     foto_work: RECT,
     /// hora de gravação da pasta das Notas e do lembretes.txt: mudou, os widgets deles pintam no próximo segundo
     mtime_notas: u64,
+    weather_cache: weather_sky::home::CacheWatch,
     mtime_lembretes: u64,
 }
 static SS: Global<Option<S>> = Global::new(None);
@@ -394,24 +395,6 @@ fn location() -> (String, String) {
     (shell::setting("tempoLat", &lat), shell::setting("tempoLon", &lon))
 }
 
-// Keep the original provider fields for old readers. The grid coordinates
-// in a response may differ from the city center, so remember the exact query.
-fn read_cache(body: &[u8], place: &(String, String)) -> Option<Weather> {
-    let doc: serde_json::Value = serde_json::from_slice(body.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(body)).ok()?;
-    let forecast = Forecast::from_document(&doc)?;
-    if let Some(saved) = doc.get("wacos_location") {
-        if *saved != serde_json::json!(place) { return None; }
-    } else if let Some((lat,lon)) = forecast.observation.coordinates {
-        // Legacy caches have only the nearest forecast grid point.
-        let dx = (lon - place.1.parse::<f64>().ok()? + 180.).rem_euclid(360.) - 180.;
-        if (lat - place.0.parse::<f64>().ok()?).abs() > 0.5 || dx.abs() > 0.5 { return None; }
-    }
-    Some(forecast.into())
-}
-
-fn cache_path() -> String {
-    format!("{}\\Shell\\tempo.json", std::env::var("APPDATA").unwrap_or_default())
-}
 fn fetch(changed: bool) {
     let place = location();
     // A single worker coalesces repeated refreshes. If the location changes
@@ -430,27 +413,17 @@ fn fetch(changed: bool) {
     std::thread::spawn(move || {
         let mut location = place;
         loop {
-            let path = weather_sky::forecast_path(&location.0, &location.1, 3);
-            let body = comum::rede::get("api.open-meteo.com", &path, "ShellProprio/1.0", 256 * 1024).unwrap_or_default();
-            let mut doc = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
-            let result = Forecast::from_document(&doc).map(Weather::from);
+            let updated = weather_sky::home::refresh(&location);
             let mut request = REQUEST.lock().unwrap();
             if let Some(newer) = request.as_ref().filter(|p| **p != location) {
                 location = newer.clone();
                 continue;
             }
             *request = None;
-            if let Some(w) = result {
-                log!("Weather updated ({:.1}°, code {})", w.temp, w.code);
-                *WX.lock().unwrap() = Some(w);
-                drop(request);
-                doc["wacos_location"] = serde_json::json!(location);
-                if let Ok(bytes) = serde_json::to_vec(&doc) {
-                    let _ = std::fs::write(cache_path(), bytes);
-                }
+            if updated {
                 unsafe { let _ = PostMessageW(HWND(timer as *mut _), WM_WX_READY, WPARAM(0), LPARAM(0)); }
             } else {
-                log!("Unable to update weather ({} bytes)", body.len());
+                log!("Unable to refresh shared home weather");
             }
             break;
         }
@@ -479,12 +452,10 @@ fn tempo_exemplo() -> Weather {
     };
     Weather { ok: true, temp: 23.0, code: 0, day: true, hi: 26.0, lo: 14.0, observation, utc_offset: off, hours }
 }
-fn load_cache() {
-    if let Ok(b) = std::fs::read(cache_path()) {
-        if let Some(w) = read_cache(&b, &location()) {
-            *WX.lock().unwrap() = Some(w);
-        }
-    }
+fn load_cache() -> bool {
+    let Some(forecast) = s().weather_cache.read_changed(&location()) else { return false };
+    *WX.lock().unwrap() = Some(forecast.into());
+    true
 }
 fn condition_of(code: i32, day: bool) -> String {
     #[cfg(feature = "weather-preview")]
@@ -2637,6 +2608,7 @@ unsafe extern "system" fn timer_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
         }
 
         WM_WX_READY => {
+            load_cache();
             refresh_weather(st, foreground_bounds());
             for i in 0..st.w.len() {
                 if st.w[i].kind == Kind::Sun {
@@ -2675,6 +2647,7 @@ unsafe extern "system" fn timer_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             // a janela da frente cobre o widget inteiro (app maximizado ou em tela cheia): os ponteiros não são vistos,
             // então não pinta a cada segundo; descoberto, o próximo tique pinta tudo
             let frente = foreground_bounds();
+            if load_cache() { let _ = PostMessageW(h, WM_WX_READY, WPARAM(0), LPARAM(0)); }
             // Notas e Lembretes: o app gravou (troca o arquivo por um .tmp, a pasta muda de hora): pinta já
             let (mut mud_n, mut mud_l) = (false, false);
             if st.w.iter().any(|w| w.on && w.kind == Kind::Notes) {
@@ -2946,13 +2919,13 @@ mod testes {
         });
         let here = ("37.32".into(), "-122.03".into());
         let there = ("51.5".into(), "-0.1".into());
-        let read = |doc: &serde_json::Value, p| read_cache(doc.to_string().as_bytes(), p);
+        let read = |doc: &serde_json::Value, p| weather_sky::home::parse_cache(doc.to_string().as_bytes(), p);
         assert_eq!(read(&doc,&here).unwrap().code,73);
         assert!(read(&doc,&there).is_none());
         doc["wacos_location"] = serde_json::json!(here);
         assert!(read(&doc,&here).is_some());
         assert!(read(&doc,&("37.33".into(), "-122.03".into())).is_none());
-        assert!(read_cache(b"{",&here).is_none());
+        assert!(weather_sky::home::parse_cache(b"{",&here).is_none());
     }
 
     #[test]

@@ -30,6 +30,7 @@ const WM_LISTA: u32 = WM_APP + 6; // várias cidades com o mesmo nome (Vec<(Stri
 const WM_FIELDLOST: u32 = WM_APP + 77;
 const TIMER_FORECAST: usize = 1;
 const TIMER_SKY: usize = 2;
+const TIMER_HOME_CACHE: usize = 3;
 
 #[derive(Clone, Default)]
 struct Place {
@@ -61,6 +62,7 @@ struct App {
     g_scroll: f32,
     g_total: f32,
     next_request: usize,
+    home_cache: weather_sky::home::CacheWatch,
     last_timer_probe: Option<Instant>,
     sky: sky::Sky,
     overlay: Option<overlay::Overlay>,
@@ -109,6 +111,19 @@ fn accept_forecast(places: &mut [Place], request: usize, forecast: Wx) {
     }
 }
 
+fn sync_home_cache() -> bool {
+    #[cfg(feature = "weather-preview")]
+    if preview::active().is_some() {
+        return false;
+    }
+    let app = a();
+    let Some(place) = app.places.first_mut() else { return false };
+    let coordinates = (place.lat.clone(), place.lon.clone());
+    let Some(forecast) = app.home_cache.read_changed(&coordinates) else { return false };
+    place.wx = forecast;
+    true
+}
+
 fn fetch(i: usize) {
     #[cfg(feature = "weather-preview")]
     if preview::active().is_some() {
@@ -125,9 +140,14 @@ fn fetch(i: usize) {
     let (lat, lon) = (p.lat.clone(), p.lon.clone());
     let h = wnd().0 as usize;
     std::thread::spawn(move || {
-        let path = weather_sky::forecast_path(&lat, &lon, 10);
-        let body = rede::get("api.open-meteo.com", &path, "SequoiaClima/1.0", 512 * 1024).unwrap_or_default();
-        let w = Wx::parse(&String::from_utf8_lossy(&body)).unwrap_or_default();
+        let w = if i == 0 {
+            weather_sky::home::refresh(&(lat, lon));
+            Wx::default()
+        } else {
+            let path = weather_sky::forecast_path(&lat, &lon, 10);
+            let body = rede::get("api.open-meteo.com", &path, "SequoiaClima/1.0", 512 * 1024).unwrap_or_default();
+            Wx::parse(&String::from_utf8_lossy(&body)).unwrap_or_default()
+        };
         let p = Box::into_raw(Box::new(w));
         unsafe {
             if PostMessageW(HWND(h as *mut _), WM_DATA, WPARAM(request), LPARAM(p as isize)).is_err() {
@@ -149,6 +169,10 @@ fn set_my_place(i: usize) {
     set_app_setting("tempoCidade", &p.name);
     set_app_setting("tempoLat", &p.lat);
     set_app_setting("tempoLon", &p.lon);
+    a().places[0].pending = None;
+    a().home_cache = weather_sky::home::CacheWatch::default();
+    sync_home_cache();
+    fetch(0);
 }
 /// cidade::Padrao: a do fuso do Windows
 fn cidade_padrao() -> (String, String, String) {
@@ -1098,6 +1122,7 @@ extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 } else {
                     let wx = *Box::from_raw(l.0 as *mut Wx);
                     accept_forecast(&mut a().places, w_.0, wx);
+                    sync_home_cache();
                 }
                 invalidate();
                 return LRESULT(0);
@@ -1108,6 +1133,12 @@ extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 a().status.clear();
                 a().side = true;
                 invalidate();
+                return LRESULT(0);
+            }
+            WM_TIMER if w_.0 == TIMER_HOME_CACHE => {
+                if sync_home_cache() {
+                    invalidate();
+                }
                 return LRESULT(0);
             }
             WM_TIMER if w_.0 == TIMER_FORECAST => {
@@ -1249,6 +1280,7 @@ extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 a().overlay = None;
                 a().sky.shutdown(h);
                 let _ = KillTimer(h, TIMER_FORECAST);
+                let _ = KillTimer(h, TIMER_HOME_CACHE);
                 PostQuitMessage(0);
                 return LRESULT(0);
             }
@@ -1338,7 +1370,11 @@ fn main() {
         for i in 0..a().places.len() {
             fetch(i);
         }
-        unsafe { SetTimer(h, TIMER_FORECAST, 15 * 60 * 1000, None); }
+        sync_home_cache();
+        unsafe {
+            SetTimer(h, TIMER_FORECAST, 15 * 60 * 1000, None);
+            SetTimer(h, TIMER_HOME_CACHE, 2000, None);
+        }
         if modo_foto() {
             foto_aguardar(|| a().places.iter().any(|p| p.pending.is_some()));
         }
